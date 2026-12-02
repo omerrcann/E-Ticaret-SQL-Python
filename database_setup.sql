@@ -57,26 +57,97 @@ INNER JOIN Urunler U ON SD.UrunID = U.UrunID
 INNER JOIN Kategoriler K ON U.KategoriID = K.KategoriID;
 GO
 
--- 3. STORED PROCEDURE
+-- 3. STORED PROCEDURE: SİPARİŞ VER
+-- Stok kontrolü, sipariş kaydı ve stok düşümü tek bir transaction içinde yapılır.
+-- UPDLOCK/HOLDLOCK: iki eşzamanlı sipariş aynı stoğu aynı anda okuyup ikisi de
+-- "yeterli" sanmasın diye satır, transaction bitene kadar kilitlenir.
 CREATE PROCEDURE sp_SiparisVer
     @MusteriID INT, @UrunID INT, @Adet INT
 AS
 BEGIN
-    DECLARE @GuncelFiyat DECIMAL(18,2);
-    DECLARE @MevcutStok INT;
-    SELECT @GuncelFiyat = Fiyat, @MevcutStok = Stok FROM Urunler WHERE UrunID = @UrunID;
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;  -- herhangi bir hata transaction'ı otomatik geri alır
 
-    IF @MevcutStok >= @Adet
-    BEGIN
+    IF @Adet IS NULL OR @Adet <= 0
+        THROW 51001, 'Adet sıfırdan büyük olmalı.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        DECLARE @GuncelFiyat DECIMAL(18,2);
+        DECLARE @MevcutStok INT;
+
+        SELECT @GuncelFiyat = Fiyat, @MevcutStok = Stok
+        FROM Urunler WITH (UPDLOCK, HOLDLOCK)
+        WHERE UrunID = @UrunID;
+
+        IF @MevcutStok IS NULL
+            THROW 51002, 'Ürün bulunamadı.', 1;
+
+        IF @MevcutStok < @Adet
+            THROW 51000, 'Yetersiz Stok! Sipariş oluşturulmadı.', 1;
+
         INSERT INTO Siparisler (MusteriID, SiparisTarihi) VALUES (@MusteriID, GETDATE());
         DECLARE @YeniSiparisID INT = SCOPE_IDENTITY();
+
         INSERT INTO SiparisDetay (SiparisID, UrunID, Adet, SatisFiyati)
         VALUES (@YeniSiparisID, @UrunID, @Adet, @GuncelFiyat);
+
         UPDATE Urunler SET Stok = Stok - @Adet WHERE UrunID = @UrunID;
-    END
-    ELSE
-    BEGIN
-        THROW 51000, 'Yetersiz Stok! Sipariş oluşturulmadı.', 1;
-    END
+
+        COMMIT TRANSACTION;
+        SELECT @YeniSiparisID AS SiparisID;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        THROW;  -- hatayı çağıran uygulamaya ilet
+    END CATCH
+END;
+GO
+
+-- 4. TRIGGER: SİPARİŞ İPTALİNDE STOK İADESİ
+-- SiparisDetay'dan satır silindiğinde (sipariş iptali) adetler stoğa geri eklenir.
+-- "deleted" sanal tablosu birden fazla satır içerebilir, bu yüzden GROUP BY ile toplanır.
+CREATE TRIGGER trg_SiparisDetay_StokIade
+ON SiparisDetay
+AFTER DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE U
+    SET U.Stok = U.Stok + D.ToplamAdet
+    FROM Urunler U
+    INNER JOIN (
+        SELECT UrunID, SUM(Adet) AS ToplamAdet
+        FROM deleted
+        GROUP BY UrunID
+    ) D ON D.UrunID = U.UrunID;
+END;
+GO
+
+-- 5. STORED PROCEDURE: SİPARİŞ İPTAL
+-- Detaylar silinince trigger stoğu iade eder; ardından sipariş başlığı silinir.
+CREATE PROCEDURE sp_SiparisIptal
+    @SiparisID INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        IF NOT EXISTS (SELECT 1 FROM Siparisler WHERE SiparisID = @SiparisID)
+            THROW 51003, 'Sipariş bulunamadı.', 1;
+
+        DELETE FROM SiparisDetay WHERE SiparisID = @SiparisID;  -- trigger burada çalışır
+        DELETE FROM Siparisler   WHERE SiparisID = @SiparisID;
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH
 END;
 GO
